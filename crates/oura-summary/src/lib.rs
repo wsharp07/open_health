@@ -548,6 +548,72 @@ fn nightly_skin_temp(temps_c: &[f64]) -> Option<f64> {
         .or_else(|| mean(temps_c))
 }
 
+/// The `p`-th percentile (0..=100) of a sample, interpolating between neighbours.
+/// `None` when empty.
+fn percentile(values: &[f64], p: f64) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<f64> = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let rank = (p / 100.0).clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let below = rank.floor() as usize;
+    let above = rank.ceil() as usize;
+    Some(sorted[below] + (sorted[above] - sorted[below]) * (rank - below as f64))
+}
+
+/// Fewest temperature samples a night needs before [`skin_temp_high`] reports.
+const MIN_TEMP_HIGH_SAMPLES: usize = 20;
+
+/// The night's warm, on-finger skin temperature (°C): the 90th percentile of its
+/// `sleep_temp_event` samples.
+///
+/// [`nightly_skin_temp`] is the minimum of the steady windows' maxima (or a plain
+/// mean), so one steady cool half hour, a hand out of the covers or a loose ring,
+/// sets the whole night's figure. A finger can read cooler than the body for many
+/// reasons but hardly warmer, so the top of the night's range is the steadier
+/// number; the 90th percentile rather than the maximum so a few stray readings do
+/// not decide it. `None` with too few samples to have a top worth the name.
+fn skin_temp_high(temps_c: &[f64]) -> Option<f64> {
+    if temps_c.len() < MIN_TEMP_HIGH_SAMPLES {
+        return None;
+    }
+    percentile(temps_c, 90.0)
+}
+
+/// Awake heart rate is collected in local-clock slots of this many seconds.
+const AWAKE_HR_SLOT_S: i64 = 300;
+/// Fewest slots (an hour of them) a day needs before it gets a resting heart rate.
+const MIN_AWAKE_HR_SLOTS: usize = 12;
+
+/// Daytime resting heart rate (bpm) per local day number, from the awake heart-rate
+/// readings grouped by local 5-minute slot (`local seconds / AWAKE_HR_SLOT_S`).
+///
+/// Each slot counts once, as the median of its readings: the ring measures in bursts,
+/// and a long burst must not outvote the rest of the day. The day's figure is the
+/// 10th percentile of its slots, the level the heart settles to when sitting still,
+/// without resting on the single lowest slot. A day with under an hour of slots has
+/// no figure.
+fn day_resting_hr(
+    awake_hr: &std::collections::BTreeMap<i64, Vec<f64>>,
+) -> std::collections::BTreeMap<i64, f64> {
+    let slots_per_day = 86_400 / AWAKE_HR_SLOT_S;
+    let mut by_day: std::collections::BTreeMap<i64, Vec<f64>> = Default::default();
+    for (slot, readings) in awake_hr {
+        if let Some(level) = median_of(readings) {
+            by_day
+                .entry(slot.div_euclid(slots_per_day))
+                .or_default()
+                .push(level);
+        }
+    }
+    by_day
+        .into_iter()
+        .filter(|(_, slots)| slots.len() >= MIN_AWAKE_HR_SLOTS)
+        .filter_map(|(day, slots)| Some((day, percentile(&slots, 10.0)?)))
+        .collect()
+}
+
 // ── per-night signal accumulation ────────────────────────────────────────────
 #[derive(Default)]
 struct Night {
@@ -2556,6 +2622,18 @@ pub fn build_summary_with_profile(
             .min_by_key(|(_, nt)| (nt.captured_unix - captured_unix).abs())
             .map(|(idx, _)| idx)
     };
+    // Heart-rate readings outside every sleep window, by local 5-minute slot: the
+    // input to `day_resting_hr`.
+    let mut awake_hr: std::collections::BTreeMap<i64, Vec<f64>> = Default::default();
+    let mut note_awake_hr = |sample_ds: i64, captured_unix: i64, bpm: f64| {
+        if (30.0..=240.0).contains(&bpm) {
+            let local = unix_s_at(sample_ds, captured_unix) as i64 + offset_seconds(tz);
+            awake_hr
+                .entry(local.div_euclid(AWAKE_HR_SLOT_S))
+                .or_default()
+                .push(bpm);
+        }
+    };
     for (ds, tag, jstr, cu) in &events {
         if !is_dated(*ds, *cu) {
             continue;
@@ -2572,6 +2650,9 @@ pub fn build_summary_with_profile(
             };
             for (sample_ds, hr, rmssd) in hrv_samples(*ds, &v) {
                 let Some(idx) = find_night(sample_ds, *cu, &nights) else {
+                    if let Some(bpm) = hr {
+                        note_awake_hr(sample_ds, *cu, bpm);
+                    }
                     continue;
                 };
                 if let Some(val) = rmssd {
@@ -2586,6 +2667,17 @@ pub fn build_summary_with_profile(
             continue;
         }
         let Some(idx) = find_night(*ds, *cu, &nights) else {
+            // Only the quality-gated beat estimates; the raw beat stream is too noisy
+            // (see `hourly_hr`). A burst shares its packet's stamp.
+            if n == "green_ibi_quality_event" {
+                if let Ok(v) = serde_json::from_str::<Value>(jstr) {
+                    for bpm in v["hr_bpm"].as_array().into_iter().flatten() {
+                        if let Some(bpm) = bpm.as_f64() {
+                            note_awake_hr(*ds, *cu, bpm);
+                        }
+                    }
+                }
+            }
             continue;
         };
         let v: Value = match serde_json::from_str(jstr) {
@@ -2861,6 +2953,10 @@ pub fn build_summary_with_profile(
         };
         let raw_mean_hrv = mean(&nt.rmssd);
         let night_rhr = raw_lowest_hr.map(|x| x.round());
+        // Candidate illness signals, exported for replay; no rule reads them yet.
+        let night_hr_mean = mean(&nt.hr).map(|x| (x * 10.0).round() / 10.0);
+        let night_temp_high = skin_temp_high(&nt.temp).map(|x| (x * 100.0).round() / 100.0);
+        let night_in_bed_h = ((nt.end_ds - nt.start_ds) as f64 / 10.0 / 3600.0 * 10.0).round() / 10.0;
         let night_hrv = raw_mean_hrv.map(|x| x.round());
         // The ring's own breath windows when it sent them, else the rhythm in its beats.
         let ring_breath = median_of(&nt.breath);
@@ -2940,7 +3036,7 @@ pub fn build_summary_with_profile(
             "raw_end": hm(raw_end_unix, tz),
             "start": hm(start_unix, tz),
             "end": hm(end_unix, tz),
-            "in_bed_h": ((nt.end_ds - nt.start_ds) as f64 / 10.0 / 3600.0 * 10.0).round() / 10.0,
+            "in_bed_h": night_in_bed_h,
             "hrv_ms": night_hrv,
             "rhr": night_rhr,
             "skin_temp": nightly_skin_temp(&nt.temp).map(|x| (x * 10.0).round() / 10.0),
@@ -2999,6 +3095,9 @@ pub fn build_summary_with_profile(
             }) } else { Value::Null },
             "breath_rate": night_breath.map(|b| (b * 10.0).round() / 10.0),
         });
+        // Added here rather than above: the object is at the macro's size limit.
+        night_json["hr_mean"] = json!(night_hr_mean);
+        night_json["skin_temp_high"] = json!(night_temp_high);
         // "ring": the ring's own per-window breath. "beats": worked out from the night's
         // heart beats because the ring sent none.
         night_json["breath_source"] = breath_source;
@@ -3060,6 +3159,9 @@ pub fn build_summary_with_profile(
                     hrv_ms: night_hrv,
                     breath_rate: night_breath,
                 },
+                hr_mean: night_hr_mean,
+                skin_temp_high: night_temp_high,
+                in_bed_h: night_in_bed_h,
             };
             match symptom_nights
                 .iter_mut()
@@ -3075,6 +3177,16 @@ pub fn build_summary_with_profile(
 
     asleep_by_day.retain(|day, _| !incomplete_sleep_days.contains(day));
     let sleep_debt = sleep_debt_summary(&asleep_by_day);
+
+    // Daytime resting heart rate per local day, keyed `yyyy-MM-dd`. Not rendered or
+    // judged yet: exported so it can be replayed against known illnesses.
+    let day_resting_hr: serde_json::Map<String, Value> = day_resting_hr(&awake_hr)
+        .into_iter()
+        .map(|(day, bpm)| {
+            let (y, m, d) = civil(day);
+            (format!("{y:04}-{m:02}-{d:02}"), json!((bpm * 10.0).round() / 10.0))
+        })
+        .collect();
 
     // Symptom signs for the most recent main sleep, judged against the nights before
     // it on the same ring: another ring's sensors read differently, skin temperature
@@ -3521,6 +3633,7 @@ pub fn build_summary_with_profile(
         // eats, judged against the wearer's own baseline. Same JSON shape as
         // IllnessResult so one card renders either source.
         "symptoms": symptoms,
+        "day_resting_hr": day_resting_hr,
         "illness": illness,
         "cardio": cva,
         "fitness": { "vo2max": (vo2max * 10.0).round() / 10.0 },
@@ -4718,6 +4831,145 @@ mod tests {
         assert_eq!(night["breath_source"], "ring");
         let beats = night["breath_from_beats"]["rate"].as_f64().unwrap();
         assert!((beats - 14.5).abs() < 0.3, "{beats}");
+    }
+
+    #[test]
+    fn percentile_interpolates_between_neighbours() {
+        assert_eq!(percentile(&[], 50.0), None);
+        assert_eq!(percentile(&[7.0], 90.0), Some(7.0));
+        let v = [4.0, 1.0, 3.0, 2.0, 5.0];
+        assert_eq!(percentile(&v, 0.0), Some(1.0));
+        assert_eq!(percentile(&v, 50.0), Some(3.0));
+        assert_eq!(percentile(&v, 100.0), Some(5.0));
+        assert!((percentile(&v, 90.0).unwrap() - 4.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn skin_temp_high_ignores_cool_stretches() {
+        // A warm night with a long, steady cool spell (hand out of the covers).
+        let mut temps = vec![35.6; 150];
+        temps.extend(vec![32.4; 90]);
+        temps.extend(vec![35.4; 60]);
+        let nightly = nightly_skin_temp(&temps).unwrap();
+        assert!(nightly < 33.0, "the cool spell sets the nightly figure: {nightly}");
+        assert_eq!(skin_temp_high(&temps), Some(35.6));
+        // A few stray hot readings do not decide it.
+        temps.extend([39.0, 39.5]);
+        assert_eq!(skin_temp_high(&temps), Some(35.6));
+        // Too few samples to say.
+        assert_eq!(skin_temp_high(&[35.5; 19]), None);
+        assert_eq!(skin_temp_high(&[35.5; 20]), Some(35.5));
+    }
+
+    #[test]
+    fn day_resting_hr_is_a_low_level_of_the_days_slots() {
+        let mut awake: std::collections::BTreeMap<i64, Vec<f64>> = Default::default();
+        // Day 10: twenty slots at 60..79 bpm. One holds a long burst with a stray low
+        // beat, which still counts as one slot at its median.
+        for k in 0..20 {
+            awake.insert(10 * 288 + 100 + k, vec![60.0 + k as f64]);
+        }
+        awake.insert(10 * 288 + 100, vec![60.0, 60.0, 60.0, 60.0, 35.0]);
+        // Day 11: eleven slots, under an hour, so no figure.
+        for k in 0..11 {
+            awake.insert(11 * 288 + k, vec![55.0]);
+        }
+        // Day 12: exactly an hour.
+        for k in 0..12 {
+            awake.insert(12 * 288 + 2 * k, vec![70.0, 72.0]);
+        }
+        let days = day_resting_hr(&awake);
+        assert_eq!(days.keys().copied().collect::<Vec<_>>(), [10, 12]);
+        assert!((days[&10] - 61.9).abs() < 1e-9, "{days:?}");
+        assert_eq!(days[&12], 71.0);
+    }
+
+    #[test]
+    fn candidate_illness_signals_reach_the_summary() {
+        let dir = std::env::temp_dir().join(format!(
+            "oura-candidate-signals-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("oura.db");
+        drop(Store::open(&db).unwrap());
+
+        // Midnight UTC, so the night and the afternoon after it share one local day.
+        let base_unix = 1_780_012_800i64;
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let insert = |ds: i64, tag: i64, name: &str, json: String| {
+            conn.execute(
+                "INSERT INTO events (serial, tag, name, ring_timestamp, body, decoded_json, captured_unix)
+                 VALUES ('S1', ?1, ?2, ?3, X'00', ?4, ?5)",
+                rusqlite::params![tag, name, ds, json, base_unix + 60_000],
+            )
+            .unwrap();
+        };
+        insert(0, 66, "time_sync", format!("{{\"unix_time\":{base_unix}}}"));
+        // In bed 00:16 to 08:16.
+        insert(
+            298_000,
+            118,
+            "bedtime_period",
+            "{\"bedtime_start_ds\":10000,\"bedtime_end_ds\":298000}".into(),
+        );
+        insert(
+            100_000,
+            93,
+            "hrv_event",
+            "{\"hr_bpm\":[52,50,48,51],\"rmssd_ms\":[30,30,30,30]}".into(),
+        );
+        // Twenty-five readings: mostly warm, a cool spell, and nothing above 35.8.
+        let mut temps = vec![35.8; 5];
+        temps.extend(vec![35.5; 10]);
+        temps.extend(vec![32.0; 10]);
+        insert(
+            150_000,
+            117,
+            "sleep_temp_event",
+            json!({ "temps_c": temps }).to_string(),
+        );
+        // An hour of awake bursts from 12:00, five minutes apart: 60..71 bpm.
+        for k in 0..12 {
+            let bpm = 60 + k;
+            insert(
+                432_000 + k * 3_000,
+                128,
+                "green_ibi_quality_event",
+                json!({ "hr_bpm": [bpm, bpm, bpm + 2] }).to_string(),
+            );
+        }
+        // A burst during the night is not daytime heart rate.
+        insert(
+            200_000,
+            128,
+            "green_ibi_quality_event",
+            "{\"hr_bpm\":[40,40]}".into(),
+        );
+        drop(conn);
+
+        let sum = build_summary(&db, 0.0, &NoModelRunner).unwrap();
+        let night = &sum["nights"].as_array().unwrap()[0];
+        assert_eq!(night["rhr"], 48.0);
+        assert_eq!(night["hr_mean"], 50.3, "{night}");
+        assert_eq!(night["skin_temp_high"], 35.8, "{night}");
+        assert_eq!(night["in_bed_h"], 8.0);
+        let day = ymd_label(base_unix as f64, 0.0);
+        assert_eq!(
+            sum["day_resting_hr"],
+            json!({ day: 61.1 }),
+            "the 10th percentile of twelve slots at 60..71"
+        );
+        let judged = &sum["symptoms"]["history"][0];
+        assert_eq!(judged["hrMean"], 50.3, "{judged}");
+        assert_eq!(judged["skinTempHigh"], 35.8);
+        assert_eq!(judged["inBedH"], 8.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
