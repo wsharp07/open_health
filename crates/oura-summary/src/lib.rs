@@ -2755,8 +2755,9 @@ pub fn build_summary_with_profile(
     let mut nights_json = Vec::new();
     let mut asleep_by_day: std::collections::BTreeMap<i64, i32> = Default::default();
     let mut incomplete_sleep_days = std::collections::BTreeSet::new();
-    // (ring serial, night) per main sleep, oldest first — the Symptom Radar input.
-    let mut symptom_nights: Vec<(Option<String>, symptoms::SymptomNight)> = Vec::new();
+    // (ring serial, window length, night) per main sleep, oldest first — the Symptom
+    // Radar input.
+    let mut symptom_nights: Vec<(Option<String>, i64, symptoms::SymptomNight)> = Vec::new();
     // Causal personal baselines for the sleep score's physiology component: for each
     // main sleep (>= MIN_BASELINE_SLEEP_DS), only strictly preceding main-sleep nights
     // (`end_unix <= start_unix`) in resolved chronological order may contribute. Naps
@@ -3044,20 +3045,30 @@ pub fn build_summary_with_profile(
             }
         }
         // Main sleeps only: a nap is neither a night to judge nor part of what is usual.
+        // And one per wake day, the longest: the opening hours of a night can also arrive
+        // as a window of their own, which would count that night twice with its early,
+        // warmer, faster-hearted readings.
         if let (true, Some(date)) = (is_main_sleep, wake_ymd.clone()) {
-            symptom_nights.push((
-                serial_at.get(&nt.captured_unix).cloned(),
-                symptoms::SymptomNight {
-                    date,
-                    day: (end_unix as i64 + offset_seconds(tz)).div_euclid(86_400),
-                    marks: symptoms::NightBiomarkers {
-                        skin_temp: nightly_skin_temp(&nt.temp),
-                        lowest_hr: night_rhr,
-                        hrv_ms: night_hrv,
-                        breath_rate: night_breath,
-                    },
+            let serial = serial_at.get(&nt.captured_unix).cloned();
+            let length = nt.end_ds - nt.start_ds;
+            let night = symptoms::SymptomNight {
+                date,
+                day: (end_unix as i64 + offset_seconds(tz)).div_euclid(86_400),
+                marks: symptoms::NightBiomarkers {
+                    skin_temp: nightly_skin_temp(&nt.temp),
+                    lowest_hr: night_rhr,
+                    hrv_ms: night_hrv,
+                    breath_rate: night_breath,
                 },
-            ));
+            };
+            match symptom_nights
+                .iter_mut()
+                .find(|(s, _, n)| *s == serial && n.day == night.day)
+            {
+                Some(same_day) if same_day.1 < length => *same_day = (serial, length, night),
+                Some(_) => {}
+                None => symptom_nights.push((serial, length, night)),
+            }
         }
     }
     nights_json.reverse();
@@ -3069,11 +3080,11 @@ pub fn build_summary_with_profile(
     // it on the same ring: another ring's sensors read differently, skin temperature
     // above all, so its nights are not this one's usual.
     let symptoms = {
-        let ring = symptom_nights.last().map(|(serial, _)| serial.clone());
+        let ring = symptom_nights.last().map(|(serial, _, _)| serial.clone());
         let nights: Vec<symptoms::SymptomNight> = symptom_nights
             .into_iter()
-            .filter(|(serial, _)| Some(serial) == ring.as_ref())
-            .map(|(_, night)| night)
+            .filter(|(serial, _, _)| Some(serial) == ring.as_ref())
+            .map(|(_, _, night)| night)
             .collect();
         symptoms::symptom_report(&nights)
     };
