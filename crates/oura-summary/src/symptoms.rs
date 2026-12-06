@@ -26,6 +26,21 @@
 //! than standard deviation because a couple of bad nights in a short history would
 //! inflate an SD enough to hide the very deviation we are looking for.
 //!
+//! ## Three ways a night can stand out
+//!
+//! 1. **Signals far off on their own**: one beyond `STRONG_Z`, or two beyond
+//!    `DEVIATION_Z`. One signal merely past `DEVIATION_Z` is no longer a sign by itself:
+//!    with four signals that happens on about one ordinary night in five.
+//! 2. **Several signals a little off together** (`combined`): an ordinary cold moves each
+//!    biomarker by one to two robust SD, which no single-signal threshold catches, but
+//!    all four leaning the same way on one night is rare.
+//! 3. **A smaller lean that lasts** (`nightsElevated`): two nights running at a level
+//!    one night alone would not be judged on.
+//!
+//! The baseline is the wearer's recent main sleeps, minus the last two days (so the
+//! nights an illness was coming on do not set the bar) and minus recent nights that
+//! were themselves flagged (so a five-night illness is not measured against itself).
+//!
 //! This is a wellness signal over four noisy numbers, not a diagnosis; short baselines
 //! make it noisier still, which is why it stays silent below [`MIN_BASELINE_NIGHTS`].
 
@@ -41,6 +56,30 @@ const DEVIATION_Z: f64 = 2.0;
 /// once anything else is also off.
 const STRONG_Z: f64 = 3.0;
 
+/// The baseline is at most this many nights, from at most this many days back, so a
+/// season's drift or a long-gone month does not widen what counts as normal.
+const BASELINE_NIGHTS: usize = 30;
+const BASELINE_DAYS: i64 = 60;
+/// Nights this close to the judged one never set its baseline: an illness usually
+/// leans on the numbers for a day or two before it shows.
+const BASELINE_LAG_DAYS: i64 = 2;
+/// Flagged nights stay out of the baseline for this long, then count as history again
+/// (so a real, lasting change becomes the new normal instead of an endless alarm).
+const FLAG_MEMORY_DAYS: i64 = 14;
+
+/// Combined score (see [`combined_score`]) at which the signals together count as a
+/// minor sign, a major sign, and the lower level that counts once it has lasted.
+/// With nothing going on the score sits near 0.8 with a spread of about 0.6.
+const COMBINED_MINOR: f64 = 2.5;
+const COMBINED_MAJOR: f64 = 4.0;
+const COMBINED_SUSTAINED: f64 = 2.0;
+/// Tonight's score that makes a major sign when the night before was already a minor one.
+const COMBINED_RUN_MAJOR: f64 = 3.0;
+/// Two judged nights further apart than this are not "running".
+const RUN_GAP_DAYS: i64 = 2;
+/// Verdicts kept per night in `history`.
+const HISTORY_NIGHTS: usize = 14;
+
 /// One night's four biomarkers. `None` where the night lacked that stream.
 #[derive(Default, Clone, Copy)]
 pub struct NightBiomarkers {
@@ -50,7 +89,16 @@ pub struct NightBiomarkers {
     pub breath_rate: Option<f64>,
 }
 
-struct Marker {
+/// A main sleep, as the caller knows it: its wake date, that date as a day number
+/// (any epoch; only differences are used) and its biomarkers.
+#[derive(Clone)]
+pub struct SymptomNight {
+    pub date: String,
+    pub day: i64,
+    pub marks: NightBiomarkers,
+}
+
+struct MarkerSpec {
     key: &'static str,
     label: &'static str,
     /// true when a HIGH value is the worrying direction
@@ -59,11 +107,49 @@ struct Marker {
     /// temperature only means something as a deviation — 34.9 °C is a number, "+0.6 °C
     /// above your normal" is a signal — and it is what the card labels it.
     as_deviation: bool,
-    value: Option<f64>,
-    history: Vec<f64>,
+    /// The least night-to-night spread this signal is credited with. Resting HR and HRV
+    /// arrive as whole numbers, so a steady sleeper's MAD is often exactly zero; without
+    /// a floor that either drops the signal or makes one beat a five-sigma event.
+    sd_floor: f64,
+    get: fn(&NightBiomarkers) -> Option<f64>,
 }
 
-fn median(values: &mut Vec<f64>) -> Option<f64> {
+const MARKERS: [MarkerSpec; 4] = [
+    MarkerSpec {
+        key: "TemperatureDeviation",
+        label: "skin temperature",
+        high_is_bad: true,
+        as_deviation: true,
+        sd_floor: 0.1,
+        get: |n| n.skin_temp,
+    },
+    MarkerSpec {
+        key: "LowestHeartRate",
+        label: "resting heart rate",
+        high_is_bad: true,
+        as_deviation: false,
+        sd_floor: 1.5,
+        get: |n| n.lowest_hr,
+    },
+    MarkerSpec {
+        key: "AverageHrv",
+        label: "HRV",
+        high_is_bad: false,
+        as_deviation: false,
+        sd_floor: 3.0,
+        get: |n| n.hrv_ms,
+    },
+    MarkerSpec {
+        key: "AverageBreath",
+        label: "respiratory rate",
+        high_is_bad: true,
+        as_deviation: false,
+        sd_floor: 0.3,
+        get: |n| n.breath_rate,
+    },
+];
+
+fn median(values: &mut [f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
@@ -77,67 +163,89 @@ fn median(values: &mut Vec<f64>) -> Option<f64> {
 }
 
 /// Median absolute deviation, scaled to be comparable with a standard deviation on
-/// normally-distributed data (the 1.4826 factor).
-fn robust_sd(values: &[f64], center: f64) -> Option<f64> {
+/// normally-distributed data (the 1.4826 factor). Zero when most nights are identical.
+fn robust_sd(values: &[f64], center: f64) -> f64 {
     let mut deviations: Vec<f64> = values.iter().map(|v| (v - center).abs()).collect();
-    let mad = median(&mut deviations)?;
-    (mad > 0.0).then_some(mad * 1.4826)
+    median(&mut deviations).unwrap_or(0.0) * 1.4826
 }
 
-/// Judge `tonight` against `history` (previous nights, any order, newest-first or not).
-///
-/// Returns the same JSON shape the torch `IllnessResult` uses, so the existing card
-/// renders either source unchanged: `{available, status, trafficLight, score, decision,
-/// daysWithData, biomarkers[]}`.
-pub fn symptom_signs(tonight: NightBiomarkers, history: &[NightBiomarkers], date: &str) -> Value {
-    let markers = [
-        Marker {
-            key: "TemperatureDeviation",
-            label: "skin temperature",
-            high_is_bad: true,
-            as_deviation: true,
-            value: tonight.skin_temp,
-            history: history.iter().filter_map(|n| n.skin_temp).collect(),
-        },
-        Marker {
-            key: "LowestHeartRate",
-            label: "resting heart rate",
-            high_is_bad: true,
-            as_deviation: false,
-            value: tonight.lowest_hr,
-            history: history.iter().filter_map(|n| n.lowest_hr).collect(),
-        },
-        Marker {
-            key: "AverageHrv",
-            label: "HRV",
-            high_is_bad: false,
-            as_deviation: false,
-            value: tonight.hrv_ms,
-            history: history.iter().filter_map(|n| n.hrv_ms).collect(),
-        },
-        Marker {
-            key: "AverageBreath",
-            label: "respiratory rate",
-            high_is_bad: true,
-            as_deviation: false,
-            value: tonight.breath_rate,
-            history: history.iter().filter_map(|n| n.breath_rate).collect(),
-        },
-    ];
+/// A signal's usual level and spread over the baseline nights; `None` when too few of
+/// them carry it.
+fn usual(spec: &MarkerSpec, baseline: &[NightBiomarkers]) -> Option<(f64, f64)> {
+    let mut values: Vec<f64> = baseline.iter().filter_map(|n| (spec.get)(n)).collect();
+    if values.len() < MIN_BASELINE_NIGHTS {
+        return None;
+    }
+    let center = median(&mut values)?;
+    Some((center, robust_sd(&values, center).max(spec.sd_floor)))
+}
 
-    let usable = markers
-        .iter()
-        .filter(|m| m.value.is_some() && m.history.len() >= MIN_BASELINE_NIGHTS)
-        .count();
-    if usable == 0 {
+/// How far each signal sits from usual, positive in the worrying direction; `None`
+/// where the night or the baseline lacks it. Indexed like [`MARKERS`].
+fn bad_zs(night: &NightBiomarkers, usuals: &[Option<(f64, f64)>; 4]) -> [Option<f64>; 4] {
+    let mut out = [None; 4];
+    for (i, spec) in MARKERS.iter().enumerate() {
+        if let (Some(value), Some((center, sd))) = ((spec.get)(night), usuals[i]) {
+            let z = (value - center) / sd;
+            out[i] = Some(if spec.high_is_bad { z } else { -z });
+        }
+    }
+    out
+}
+
+/// All the signals as one number: the worrying-direction deviations added up and scaled
+/// by √k so the bar does not move with how many signals a night has. A good reading
+/// (HRV up, say) counts as zero rather than cancelling a bad one, and one wild reading
+/// is capped so it cannot stand in for agreement. `None` with fewer than two signals:
+/// "together" needs company.
+fn combined_score(zs: &[Option<f64>; 4]) -> Option<f64> {
+    let present: Vec<f64> = zs.iter().flatten().map(|z| z.clamp(0.0, 4.0)).collect();
+    (present.len() >= 2).then(|| present.iter().sum::<f64>() / (present.len() as f64).sqrt())
+}
+
+/// The baseline for `nights[i]`: earlier nights inside the window, skipping the last
+/// couple of days and recently flagged nights. Falls back to every earlier night in the
+/// window while history is too short to be that choosy.
+fn baseline_for(nights: &[SymptomNight], decisions: &[u8], i: usize) -> Vec<NightBiomarkers> {
+    let day = nights[i].day;
+    let in_window = |j: &usize| day - nights[*j].day <= BASELINE_DAYS;
+    let mut picked: Vec<usize> = (0..i)
+        .rev()
+        .filter(in_window)
+        .filter(|&j| {
+            let age = day - nights[j].day;
+            age > BASELINE_LAG_DAYS && !(decisions[j] > 0 && age <= FLAG_MEMORY_DAYS)
+        })
+        .take(BASELINE_NIGHTS)
+        .collect();
+    if picked.len() < MIN_BASELINE_NIGHTS {
+        picked = (0..i)
+            .rev()
+            .filter(in_window)
+            .take(BASELINE_NIGHTS)
+            .collect();
+    }
+    picked.into_iter().map(|j| nights[j].marks).collect()
+}
+
+/// Judge `nights[i]`, given the decisions already made for the nights before it.
+fn judge(nights: &[SymptomNight], decisions: &[u8], i: usize) -> Value {
+    let tonight = &nights[i];
+    let baseline = baseline_for(nights, decisions, i);
+    let mut usuals = [None; 4];
+    for (k, spec) in MARKERS.iter().enumerate() {
+        usuals[k] = usual(spec, &baseline);
+    }
+    let zs = bad_zs(&tonight.marks, &usuals);
+    if zs.iter().all(Option::is_none) {
         return json!({
             "available": false,
-            "status": if history.len() < MIN_BASELINE_NIGHTS { "MISSING_SLEEP_DATA" } else { "MISSING_LAST_NIGHT_SLEEP" },
+            "status": if baseline.len() < MIN_BASELINE_NIGHTS { "MISSING_SLEEP_DATA" } else { "MISSING_LAST_NIGHT_SLEEP" },
             "trafficLight": "",
             "score": 0.0,
             "decision": 0,
-            "date": date,
-            "daysWithData": history.len(),
+            "date": tonight.date,
+            "daysWithData": baseline.len(),
             "biomarkers": [],
             "basis": "deviation from your own baseline",
         });
@@ -147,22 +255,12 @@ pub fn symptom_signs(tonight: NightBiomarkers, history: &[NightBiomarkers], date
     let mut flags = 0;
     let mut strong = 0;
     let mut worst_z: f64 = 0.0;
-
-    for marker in &markers {
-        let (Some(value), true) = (marker.value, marker.history.len() >= MIN_BASELINE_NIGHTS)
+    for (k, spec) in MARKERS.iter().enumerate() {
+        let (Some(bad_z), Some((center, sd)), Some(value)) =
+            (zs[k], usuals[k], (spec.get)(&tonight.marks))
         else {
             continue;
         };
-        let mut history = marker.history.clone();
-        let Some(center) = median(&mut history) else {
-            continue;
-        };
-        let Some(sd) = robust_sd(&marker.history, center) else {
-            continue;
-        };
-        let z = (value - center) / sd;
-        // signed so that positive always means "the worrying direction"
-        let bad_z = if marker.high_is_bad { z } else { -z };
         let deviating = bad_z >= DEVIATION_Z;
         if deviating {
             flags += 1;
@@ -171,10 +269,10 @@ pub fn symptom_signs(tonight: NightBiomarkers, history: &[NightBiomarkers], date
             }
         }
         worst_z = worst_z.max(bad_z);
-        let origin = if marker.as_deviation { center } else { 0.0 };
+        let origin = if spec.as_deviation { center } else { 0.0 };
         biomarkers.push(json!({
-            "type": marker.key,
-            "label": marker.label,
+            "type": spec.key,
+            "label": spec.label,
             "value": ((value - origin) * 100.0).round() / 100.0,
             // the band a normal night for you falls in
             "lower": ((center - origin - DEVIATION_Z * sd) * 100.0).round() / 100.0,
@@ -182,7 +280,7 @@ pub fn symptom_signs(tonight: NightBiomarkers, history: &[NightBiomarkers], date
             "indicatesSymptoms": deviating,
             "reason": if !deviating {
                 Value::Null
-            } else if z > 0.0 {
+            } else if value > center {
                 json!("ELEVATED")
             } else {
                 json!("DECREASED")
@@ -191,14 +289,63 @@ pub fn symptom_signs(tonight: NightBiomarkers, history: &[NightBiomarkers], date
         }));
     }
 
-    // Two biomarkers moving together is the pattern worth flagging; one alone is
-    // usually a late meal, a hard session, or a warm room.
-    let decision = if flags >= 3 || (flags >= 2 && strong >= 1) {
+    // The nights leading up to this one, measured against the same baseline: how long
+    // the signals have leaned the same way, and how far on the night before.
+    let combined = combined_score(&zs);
+    let mut nights_elevated = 0;
+    let mut previous_combined = None;
+    if combined.is_some_and(|c| c >= COMBINED_SUSTAINED) {
+        nights_elevated = 1;
+        let mut j = i;
+        while j > 0 && nights[j].day - nights[j - 1].day <= RUN_GAP_DAYS {
+            j -= 1;
+            let earlier = combined_score(&bad_zs(&nights[j].marks, &usuals));
+            if j + 1 == i {
+                previous_combined = earlier;
+            }
+            if !earlier.is_some_and(|c| c >= COMBINED_SUSTAINED) {
+                break;
+            }
+            nights_elevated += 1;
+        }
+    }
+
+    // One signal a little past its band is usually a late meal, a hard session, or a
+    // warm room, and with four signals it happens most weeks: it takes a strong one, or
+    // two, to count. Two with a strong one, or three, is the classic pattern.
+    let by_signal = if flags >= 3 || (flags >= 2 && strong >= 1) {
         2
-    } else if flags >= 1 {
+    } else if flags >= 2 || strong >= 1 {
         1
     } else {
         0
+    };
+    let c = combined.unwrap_or(0.0);
+    let by_combined = if c >= COMBINED_MAJOR {
+        2
+    } else if c >= COMBINED_MINOR {
+        1
+    } else {
+        0
+    };
+    let by_run =
+        if c >= COMBINED_RUN_MAJOR && previous_combined.is_some_and(|p| p >= COMBINED_MINOR) {
+            2
+        } else if nights_elevated >= 2 {
+            1
+        } else {
+            0
+        };
+    let decision = by_signal.max(by_combined).max(by_run);
+    // What carried the verdict, for the card's one sentence.
+    let pattern = if decision == 0 {
+        Value::Null
+    } else if by_signal == decision {
+        json!("signals")
+    } else if by_combined == decision {
+        json!("together")
+    } else {
+        json!("sustained")
     };
     let status = ["NO_SIGNS", "MINOR_SIGNS", "MAJOR_SIGNS"][decision as usize];
 
@@ -209,107 +356,340 @@ pub fn symptom_signs(tonight: NightBiomarkers, history: &[NightBiomarkers], date
         // 0..1, how far the worst biomarker has travelled toward the strong threshold
         "score": ((worst_z.max(0.0) / STRONG_Z).min(1.0) * 100.0).round() / 100.0,
         "decision": decision,
-        "date": date,
-        "daysWithData": history.len(),
+        "date": tonight.date,
+        "daysWithData": baseline.len(),
         "biomarkers": biomarkers,
+        "combined": combined.map(|c| (c * 10.0).round() / 10.0),
+        "nightsElevated": nights_elevated,
+        "pattern": pattern,
         "basis": "deviation from your own baseline",
     })
+}
+
+/// Symptom signs for the newest of `nights` (main sleeps from one ring, oldest first).
+///
+/// The JSON keeps the shape the torch `IllnessResult` uses, so the existing card renders
+/// either source unchanged: `{available, status, trafficLight, score, decision,
+/// daysWithData, biomarkers[]}`. On top of that: `combined`, `nightsElevated`, `pattern`
+/// ("signals", "together" or "sustained") and `history`, the verdict for each of the
+/// last nights (`{date, available, decision, combined}`, oldest first, the newest
+/// included) so a client can show what was said on the nights before.
+pub fn symptom_report(nights: &[SymptomNight]) -> Value {
+    // Every night is judged in order: which earlier nights were flagged decides what a
+    // later night's baseline leaves out.
+    let mut decisions: Vec<u8> = Vec::with_capacity(nights.len());
+    let mut history = Vec::new();
+    let mut newest = Value::Null;
+    for i in 0..nights.len() {
+        let verdict = judge(nights, &decisions, i);
+        decisions.push(verdict["decision"].as_u64().unwrap_or(0) as u8);
+        if i + HISTORY_NIGHTS >= nights.len() {
+            history.push(json!({
+                "date": verdict["date"],
+                "available": verdict["available"],
+                "decision": verdict["decision"],
+                "combined": verdict["combined"],
+            }));
+        }
+        newest = verdict;
+    }
+    if let Some(map) = newest.as_object_mut() {
+        map.insert("history".into(), Value::Array(history));
+    }
+    newest
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn steady(n: usize) -> Vec<NightBiomarkers> {
+    fn night(day: i64, marks: NightBiomarkers) -> SymptomNight {
+        SymptomNight {
+            date: format!("day-{day}"),
+            day,
+            marks,
+        }
+    }
+
+    /// Ordinary nights: each signal wanders over five levels around its usual, out of
+    /// step with the others, so no night has them all leaning one way.
+    /// Spreads (robust SD): temp 0.148, HR 1.5 (floor), HRV 4.4, breath 0.3.
+    fn steady(n: usize) -> Vec<SymptomNight> {
+        const WOBBLE: [f64; 5] = [0.0, 1.0, -0.5, -1.0, 0.5];
         (0..n)
             .map(|i| {
-                // a little natural wobble, alternating so the median stays put
-                let wobble = if i % 2 == 0 { 0.1 } else { -0.1 };
-                NightBiomarkers {
-                    skin_temp: Some(35.0 + wobble),
-                    lowest_hr: Some(50.0 + wobble * 10.0),
-                    hrv_ms: Some(60.0 + wobble * 10.0),
-                    breath_rate: Some(15.0 + wobble),
-                }
+                night(
+                    i as i64,
+                    NightBiomarkers {
+                        skin_temp: Some(35.0 + 0.2 * WOBBLE[i % 5]),
+                        lowest_hr: Some(50.0 + 2.0 * WOBBLE[(i + 1) % 5]),
+                        hrv_ms: Some(60.0 + 6.0 * WOBBLE[(i + 2) % 5]),
+                        breath_rate: Some(15.0 + 0.4 * WOBBLE[(i + 3) % 5]),
+                    },
+                )
             })
             .collect()
     }
 
     #[test]
+    fn ordinary_nights_stay_quiet_night_after_night() {
+        let v = symptom_report(&steady(60));
+        for h in v["history"].as_array().unwrap() {
+            assert_eq!(h["decision"], 0, "{v}");
+        }
+    }
+
+    /// `steady(n)` followed by one more night with these biomarkers.
+    fn then(n: usize, marks: NightBiomarkers) -> Value {
+        let mut nights = steady(n);
+        nights.push(night(n as i64, marks));
+        symptom_report(&nights)
+    }
+
+    const USUAL: NightBiomarkers = NightBiomarkers {
+        skin_temp: Some(35.0),
+        lowest_hr: Some(50.0),
+        hrv_ms: Some(60.0),
+        breath_rate: Some(15.0),
+    };
+
+    fn marker<'a>(v: &'a Value, key: &str) -> &'a Value {
+        v["biomarkers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["type"] == key)
+            .unwrap()
+    }
+
+    #[test]
     fn says_nothing_without_enough_history() {
-        let history = steady(3);
-        let v = symptom_signs(history[0], &history, "2026-09-14");
+        let v = symptom_report(&steady(4));
         assert_eq!(v["available"], false);
         assert_eq!(v["status"], "MISSING_SLEEP_DATA");
+        assert_eq!(symptom_report(&[]), Value::Null);
     }
 
     #[test]
     fn a_normal_night_is_quiet() {
-        let history = steady(14);
-        let v = symptom_signs(history[0], &history, "2026-09-14");
+        let v = then(14, USUAL);
         assert_eq!(v["status"], "NO_SIGNS", "{v}");
         assert_eq!(v["decision"], 0);
+        assert_eq!(v["pattern"], Value::Null);
     }
 
     #[test]
     fn one_biomarker_off_is_only_a_minor_sign() {
-        let history = steady(14);
-        let tonight = NightBiomarkers {
-            skin_temp: Some(36.2), // well up on a 35.0 baseline
-            ..history[0]
-        };
-        let v = symptom_signs(tonight, &history, "2026-09-14");
+        let v = then(
+            14,
+            NightBiomarkers {
+                skin_temp: Some(36.2),
+                ..USUAL
+            },
+        );
         assert_eq!(v["status"], "MINOR_SIGNS", "{v}");
+        assert_eq!(v["pattern"], "signals");
     }
 
     #[test]
     fn the_classic_pattern_is_a_major_sign() {
-        let history = steady(14);
         // fever, tachycardia, suppressed HRV, fast breathing — all at once
-        let tonight = NightBiomarkers {
-            skin_temp: Some(36.5),
-            lowest_hr: Some(62.0),
-            hrv_ms: Some(38.0),
-            breath_rate: Some(18.0),
-        };
-        let v = symptom_signs(tonight, &history, "2026-09-14");
+        let v = then(
+            14,
+            NightBiomarkers {
+                skin_temp: Some(36.5),
+                lowest_hr: Some(62.0),
+                hrv_ms: Some(38.0),
+                breath_rate: Some(18.0),
+            },
+        );
         assert_eq!(v["status"], "MAJOR_SIGNS", "{v}");
-        let flagged: Vec<&str> = v["biomarkers"]
+        let flagged = v["biomarkers"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|b| b["indicatesSymptoms"] == true)
-            .map(|b| b["type"].as_str().unwrap())
-            .collect();
-        assert_eq!(flagged.len(), 4, "{v}");
+            .count();
+        assert_eq!(flagged, 4, "{v}");
         // HRV must be flagged for falling, not rising
-        let hrv = v["biomarkers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|b| b["type"] == "AverageHrv")
-            .unwrap();
-        assert_eq!(hrv["reason"], "DECREASED");
+        assert_eq!(marker(&v, "AverageHrv")["reason"], "DECREASED");
     }
 
     /// The baseline must exclude tonight, or a sustained fever slowly becomes "normal".
     #[test]
     fn tonight_does_not_set_its_own_baseline() {
-        let history = steady(14);
-        let feverish = NightBiomarkers {
-            skin_temp: Some(36.5),
-            ..history[0]
-        };
-        let v = symptom_signs(feverish, &history, "2026-09-14");
-        let temp = v["biomarkers"]
+        let v = then(
+            14,
+            NightBiomarkers {
+                skin_temp: Some(36.5),
+                ..USUAL
+            },
+        );
+        let temp = marker(&v, "TemperatureDeviation");
+        assert_eq!(temp["indicatesSymptoms"], true, "{v}");
+        // reported as a change from baseline, so the band straddles zero
+        assert!(
+            temp["upper"].as_f64().unwrap() < 1.0,
+            "baseline must ignore tonight: {v}"
+        );
+        assert!(
+            temp["value"].as_f64().unwrap() > 1.0,
+            "should read as +1.5 C, not 36.5: {v}"
+        );
+    }
+
+    /// The cold no single-signal rule sees: every signal about 1.5 robust SD off.
+    fn mild() -> NightBiomarkers {
+        NightBiomarkers {
+            skin_temp: Some(35.22),
+            lowest_hr: Some(52.3),
+            hrv_ms: Some(53.3),
+            breath_rate: Some(15.45),
+        }
+    }
+
+    #[test]
+    fn several_signals_a_little_off_together_is_a_sign() {
+        let v = then(20, mild());
+        assert_eq!(v["status"], "MINOR_SIGNS", "{v}");
+        assert_eq!(v["pattern"], "together");
+        let flagged = v["biomarkers"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|b| b["type"] == "TemperatureDeviation")
-            .unwrap();
-        assert_eq!(temp["indicatesSymptoms"], true, "{v}");
-        // reported as a change from baseline, so the band straddles zero
-        assert!(temp["upper"].as_f64().unwrap() < 1.0, "baseline must ignore tonight: {v}");
-        assert!(temp["value"].as_f64().unwrap() > 1.0, "should read as +1.5 C, not 36.5: {v}");
+            .filter(|b| b["indicatesSymptoms"] == true)
+            .count();
+        assert_eq!(flagged, 0, "no signal is off on its own: {v}");
+        assert!(v["combined"].as_f64().unwrap() >= COMBINED_MINOR, "{v}");
+    }
+
+    #[test]
+    fn a_good_reading_does_not_cancel_a_bad_one() {
+        // Skin temperature well down and HRV well up alongside two mildly bad signals.
+        let v = then(
+            20,
+            NightBiomarkers {
+                skin_temp: Some(34.0),
+                hrv_ms: Some(90.0),
+                ..mild()
+            },
+        );
+        assert_eq!(
+            v["combined"], 1.5,
+            "two signals at 1.5, the good two counted as zero: {v}"
+        );
+    }
+
+    /// Two days coming on, then three days ill, none of it dramatic on any one night.
+    #[test]
+    fn an_illness_that_builds_is_seen_and_does_not_become_the_baseline() {
+        let mut nights = steady(30);
+        let lean = NightBiomarkers {
+            skin_temp: Some(35.16),
+            lowest_hr: Some(51.7),
+            hrv_ms: Some(55.0),
+            breath_rate: Some(15.33),
+        };
+        for d in 30..32 {
+            nights.push(night(d, lean));
+        }
+        for d in 32..35 {
+            nights.push(night(d, mild()));
+        }
+        let first = symptom_report(&nights[..31]);
+        assert_eq!(
+            first["status"], "NO_SIGNS",
+            "one mild night alone stays quiet: {first}"
+        );
+        let second = symptom_report(&nights[..32]);
+        assert_eq!(second["status"], "MINOR_SIGNS", "{second}");
+        assert_eq!(second["pattern"], "sustained");
+        assert_eq!(second["nightsElevated"], 2);
+
+        let last = symptom_report(&nights);
+        assert_eq!(last["status"], "MAJOR_SIGNS", "{last}");
+        assert_eq!(last["nightsElevated"], 5);
+        // The ill nights did not move what counts as usual.
+        assert_eq!(marker(&last, "LowestHeartRate")["upper"], 53.0);
+        let history: Vec<u64> = last["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["decision"].as_u64().unwrap())
+            .collect();
+        assert_eq!(history.len(), HISTORY_NIGHTS);
+        assert_eq!(history[HISTORY_NIGHTS - 5..], [0, 1, 1, 2, 2], "{last}");
+        assert_eq!(last["history"][HISTORY_NIGHTS - 1]["date"], last["date"]);
+    }
+
+    #[test]
+    fn nights_far_apart_are_not_a_run() {
+        let mut nights = steady(30);
+        let lean = NightBiomarkers {
+            skin_temp: Some(35.16),
+            lowest_hr: Some(51.7),
+            hrv_ms: Some(55.0),
+            breath_rate: Some(15.33),
+        };
+        nights.push(night(30, lean));
+        nights.push(night(34, lean));
+        let v = symptom_report(&nights);
+        assert_eq!(v["status"], "NO_SIGNS", "{v}");
+        assert_eq!(v["nightsElevated"], 1);
+    }
+
+    /// Whole-number resting HR that never moves has a MAD of zero. The signal must stay
+    /// in the check, with a spread that makes a real rise count and one beat not.
+    #[test]
+    fn a_perfectly_steady_signal_is_still_judged() {
+        let flat: Vec<SymptomNight> = (0..14).map(|d| night(d, USUAL)).collect();
+        let with = |hr: f64| {
+            let mut nights = flat.clone();
+            nights.push(night(
+                14,
+                NightBiomarkers {
+                    lowest_hr: Some(hr),
+                    ..USUAL
+                },
+            ));
+            symptom_report(&nights)
+        };
+        let up = with(54.0);
+        assert_eq!(
+            marker(&up, "LowestHeartRate")["indicatesSymptoms"],
+            true,
+            "{up}"
+        );
+        let one_beat = with(51.0);
+        assert_eq!(one_beat["status"], "NO_SIGNS", "{one_beat}");
+        assert_eq!(one_beat["biomarkers"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn old_nights_leave_the_baseline() {
+        // A different normal three months ago must not widen today's band.
+        let mut nights: Vec<SymptomNight> = (0..30)
+            .map(|d| {
+                night(
+                    d,
+                    NightBiomarkers {
+                        lowest_hr: Some(60.0 + (d % 5) as f64),
+                        ..USUAL
+                    },
+                )
+            })
+            .collect();
+        nights.extend(steady(20).into_iter().map(|n| night(n.day + 100, n.marks)));
+        nights.push(night(120, USUAL));
+        let v = symptom_report(&nights);
+        assert_eq!(v["daysWithData"], 18, "{v}");
+        assert_eq!(marker(&v, "LowestHeartRate")["upper"], 53.0, "{v}");
+    }
+
+    #[test]
+    fn a_night_without_readings_waits() {
+        let v = then(14, NightBiomarkers::default());
+        assert_eq!(v["available"], false);
+        assert_eq!(v["status"], "MISSING_LAST_NIGHT_SLEEP");
     }
 }

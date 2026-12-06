@@ -203,6 +203,11 @@ has no `illness`) and the ring-clock warnings (`clock.warnings`). Still iOS-only
   (`hourly_hr` is FFI-only; no `/api` endpoint yet).
 - **Symptom Radar details**: all four biomarkers with their personal band
   (`lower`/`upper`); the web lists only the flagged ones.
+- **Symptom Radar across nights** (`symptoms.combined`, `nightsElevated`, `pattern`,
+  `history`): the verdict now also comes from several signals leaning together and
+  from a lean that lasts, and carries the last 14 nights' verdicts. Both clients show
+  the verdict and the flagged biomarkers as before; neither yet says which pattern
+  carried it or draws the look-back (Noura does).
 
 ## Known gaps (in the summary, rendered by neither client yet)
 
