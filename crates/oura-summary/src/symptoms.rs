@@ -77,8 +77,6 @@ const COMBINED_SUSTAINED: f64 = 2.0;
 const COMBINED_RUN_MAJOR: f64 = 3.0;
 /// Two judged nights further apart than this are not "running".
 const RUN_GAP_DAYS: i64 = 2;
-/// Verdicts kept per night in `history`.
-const HISTORY_NIGHTS: usize = 14;
 
 /// One night's four biomarkers. `None` where the night lacked that stream.
 #[derive(Default, Clone, Copy)]
@@ -371,9 +369,11 @@ fn judge(nights: &[SymptomNight], decisions: &[u8], i: usize) -> Value {
 /// The JSON keeps the shape the torch `IllnessResult` uses, so the existing card renders
 /// either source unchanged: `{available, status, trafficLight, score, decision,
 /// daysWithData, biomarkers[]}`. On top of that: `combined`, `nightsElevated`, `pattern`
-/// ("signals", "together" or "sustained") and `history`, the verdict for each of the
-/// last nights (`{date, available, decision, combined}`, oldest first, the newest
-/// included) so a client can show what was said on the nights before.
+/// ("signals", "together" or "sustained") and `history`: every night that was judged,
+/// oldest first and the newest included, with its verdict and the readings it was
+/// judged on (`{date, available, decision, combined, skinTemp, lowestHr, hrvMs,
+/// breathRate}`). A client can show what was said on the nights before, and the
+/// readings are enough to replay the check away from the ring database.
 pub fn symptom_report(nights: &[SymptomNight]) -> Value {
     // Every night is judged in order: which earlier nights were flagged decides what a
     // later night's baseline leaves out.
@@ -383,14 +383,18 @@ pub fn symptom_report(nights: &[SymptomNight]) -> Value {
     for i in 0..nights.len() {
         let verdict = judge(nights, &decisions, i);
         decisions.push(verdict["decision"].as_u64().unwrap_or(0) as u8);
-        if i + HISTORY_NIGHTS >= nights.len() {
-            history.push(json!({
-                "date": verdict["date"],
-                "available": verdict["available"],
-                "decision": verdict["decision"],
-                "combined": verdict["combined"],
-            }));
-        }
+        let marks = &nights[i].marks;
+        let round2 = |v: Option<f64>| v.map(|x| (x * 100.0).round() / 100.0);
+        history.push(json!({
+            "date": verdict["date"],
+            "available": verdict["available"],
+            "decision": verdict["decision"],
+            "combined": verdict["combined"],
+            "skinTemp": round2(marks.skin_temp),
+            "lowestHr": round2(marks.lowest_hr),
+            "hrvMs": round2(marks.hrv_ms),
+            "breathRate": round2(marks.breath_rate),
+        }));
         newest = verdict;
     }
     if let Some(map) = newest.as_object_mut() {
@@ -617,9 +621,16 @@ mod tests {
             .iter()
             .map(|h| h["decision"].as_u64().unwrap())
             .collect();
-        assert_eq!(history.len(), HISTORY_NIGHTS);
-        assert_eq!(history[HISTORY_NIGHTS - 5..], [0, 1, 1, 2, 2], "{last}");
-        assert_eq!(last["history"][HISTORY_NIGHTS - 1]["date"], last["date"]);
+        assert_eq!(history.len(), nights.len(), "every judged night is listed");
+        assert_eq!(history[history.len() - 5..], [0, 1, 1, 2, 2], "{last}");
+        let newest = &last["history"][history.len() - 1];
+        assert_eq!(newest["date"], last["date"]);
+        // The readings each night was judged on travel with its verdict.
+        assert_eq!(newest["skinTemp"], 35.22);
+        assert_eq!(newest["lowestHr"], 52.3);
+        assert_eq!(newest["hrvMs"], 53.3);
+        assert_eq!(newest["breathRate"], 15.45);
+        assert_eq!(last["history"][0]["available"], false, "too early to judge: {last}");
     }
 
     #[test]
