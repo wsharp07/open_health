@@ -226,6 +226,12 @@ has no `illness`) and the ring-clock warnings (`clock.warnings`). Still iOS-only
   that neither the model runner nor the ring staged with `stage_night_from_signals`
   (`staging_source: "signals"`), so `metrics`, `sleep_score` and `sleep_debt` exist
   without a model. Both clients already draw `stages`; neither labels the source yet.
+- **Candidate illness signals** (`nights[].hr_mean`, `nights[].skin_temp_high`, top-level
+  `day_resting_hr`, and `hrMean` / `skinTempHigh` / `inBedH` in `symptoms.history[]`): the
+  night's mean heart rate, the 90th percentile of its skin-temperature samples (the nightly
+  `skin_temp` follows the coolest steady stretch), and a daytime resting heart rate per
+  local day (10th percentile of awake 5-minute slots). Exported so they can be replayed
+  against known illnesses; the symptom check does not read them and neither client shows them.
 
 ## Known gaps (web-only, not yet on iOS)
 

@@ -94,6 +94,13 @@ pub struct SymptomNight {
     pub date: String,
     pub day: i64,
     pub marks: NightBiomarkers,
+    /// Readings no rule looks at, already rounded by the caller. They ride along into
+    /// `history` so candidate signals can be replayed against known illnesses: mean
+    /// heart rate (bpm), the warm end of the night's skin temperature (°C) and hours
+    /// in bed.
+    pub hr_mean: Option<f64>,
+    pub skin_temp_high: Option<f64>,
+    pub in_bed_h: f64,
 }
 
 struct MarkerSpec {
@@ -373,7 +380,8 @@ fn judge(nights: &[SymptomNight], decisions: &[u8], i: usize) -> Value {
 /// oldest first and the newest included, with its verdict and the readings it was
 /// judged on (`{date, available, decision, combined, skinTemp, lowestHr, hrvMs,
 /// breathRate}`). A client can show what was said on the nights before, and the
-/// readings are enough to replay the check away from the ring database.
+/// readings are enough to replay the check away from the ring database. Each entry
+/// also carries `hrMean`, `skinTempHigh` and `inBedH`, which no rule here reads.
 pub fn symptom_report(nights: &[SymptomNight]) -> Value {
     // Every night is judged in order: which earlier nights were flagged decides what a
     // later night's baseline leaves out.
@@ -394,6 +402,10 @@ pub fn symptom_report(nights: &[SymptomNight]) -> Value {
             "lowestHr": round2(marks.lowest_hr),
             "hrvMs": round2(marks.hrv_ms),
             "breathRate": round2(marks.breath_rate),
+            // Not judged: candidate signals, exported for replay.
+            "hrMean": nights[i].hr_mean,
+            "skinTempHigh": nights[i].skin_temp_high,
+            "inBedH": nights[i].in_bed_h,
         }));
         newest = verdict;
     }
@@ -412,6 +424,9 @@ mod tests {
             date: format!("day-{day}"),
             day,
             marks,
+            hr_mean: None,
+            skin_temp_high: None,
+            in_bed_h: 8.0,
         }
     }
 
@@ -630,7 +645,35 @@ mod tests {
         assert_eq!(newest["lowestHr"], 52.3);
         assert_eq!(newest["hrvMs"], 53.3);
         assert_eq!(newest["breathRate"], 15.45);
+        // So do the readings that are only exported.
+        assert_eq!(newest["hrMean"], Value::Null);
+        assert_eq!(newest["skinTempHigh"], Value::Null);
+        assert_eq!(newest["inBedH"], 8.0);
         assert_eq!(last["history"][0]["available"], false, "too early to judge: {last}");
+    }
+
+    /// `hrMean`, `skinTempHigh` and `inBedH` are listed but never judged.
+    #[test]
+    fn exported_readings_do_not_change_the_verdict() {
+        let mut nights = steady(20);
+        nights.push(night(20, mild()));
+        let plain = symptom_report(&nights);
+        for n in &mut nights {
+            n.hr_mean = Some(71.3);
+            n.skin_temp_high = Some(36.42);
+            n.in_bed_h = 11.5;
+        }
+        let mut loaded = symptom_report(&nights);
+        let newest = &loaded["history"][20];
+        assert_eq!(newest["hrMean"], 71.3);
+        assert_eq!(newest["skinTempHigh"], 36.42);
+        assert_eq!(newest["inBedH"], 11.5);
+        for h in loaded["history"].as_array_mut().unwrap() {
+            h["hrMean"] = Value::Null;
+            h["skinTempHigh"] = Value::Null;
+            h["inBedH"] = json!(8.0);
+        }
+        assert_eq!(loaded, plain);
     }
 
     #[test]
