@@ -246,15 +246,14 @@ impl RingClock {
 
     pub(crate) fn resolve(&self, ds: i64, captured_unix: i64) -> Resolved {
         let epoch = self.epoch_for(ds, captured_unix);
+        let split = epoch.anchors.partition_point(|(tick, _)| *tick < ds);
+        let before = &epoch.anchors[..split];
+        let next = epoch.anchors.get(split).copied();
         let mut had_in_epoch_anchor = false;
-        if let Some((anchor_ds, anchor_unix)) = epoch
-            .anchors
-            .iter()
-            .min_by_key(|(a, _)| (*a as i128 - ds as i128).unsigned_abs())
-        {
+        if let Some((anchor_ds, anchor_unix)) = Self::nearest_anchor(before, next, ds) {
             had_in_epoch_anchor = true;
-            let predicted = *anchor_unix as f64 + (ds - *anchor_ds) as f64 / 10.0;
-            match Self::bracket(&epoch.anchors, ds) {
+            let predicted = anchor_unix as f64 + (ds - anchor_ds) as f64 / 10.0;
+            match Self::bracket(before.last().copied(), next, ds) {
                 Bracket::Erratic => {
                     // Any prediction would scatter the data across fabricated days.
                     return Resolved {
@@ -450,13 +449,29 @@ impl RingClock {
         serde_json::json!({ "epochs": epochs })
     }
 
+    /// Only the adjacent ticks can be closest. The original scan broke ties by
+    /// sorted order (earlier tick, then earlier UTC for duplicates). The bracket
+    /// still needs the last anchor at the earlier tick to detect clock corrections.
+    fn nearest_anchor(
+        before: &[(i64, i64)],
+        next: Option<(i64, i64)>,
+        ds: i64,
+    ) -> Option<(i64, i64)> {
+        let Some(&(tick, _)) = before.last() else {
+            return next;
+        };
+        if next.is_some_and(|(after, _)| after.abs_diff(ds) < tick.abs_diff(ds)) {
+            return next;
+        }
+        let first = before.partition_point(|(a, _)| *a < tick);
+        Some(before[first])
+    }
+
     /// How the anchors on either side of `ds` (sorted by ds) relate. Outside the
     /// anchored range the single nearest anchor extrapolates as usual — that is how
     /// an ordinary boot's first hours are dated.
-    fn bracket(anchors: &[(i64, i64)], ds: i64) -> Bracket {
-        let idx = anchors.partition_point(|(a, _)| *a < ds);
-        let (Some(&next), Some(prev)) = (anchors.get(idx), idx.checked_sub(1).map(|i| anchors[i]))
-        else {
+    fn bracket(prev: Option<(i64, i64)>, next: Option<(i64, i64)>, ds: i64) -> Bracket {
+        let (Some(prev), Some(next)) = (prev, next) else {
             return Bracket::Consistent;
         };
         if next.0 == ds {
@@ -523,6 +538,74 @@ mod tests {
 
     fn event(ds: i64, tag: u8, json: &str, captured: i64) -> (i64, u8, String, i64) {
         (ds, tag, json.into(), captured)
+    }
+
+    #[test]
+    fn nearest_anchor_matches_linear_search_across_reboots_and_duplicate_ticks() {
+        // Two overlapping boots. Each has small clock corrections, including multiple
+        // UTC values for a single tick. Give the duplicates in reverse UTC order.
+        let offsets = [
+            (0, 0),
+            (100, 13),
+            (100, 11),
+            (100, 10),
+            (200, 23),
+            (200, 22),
+        ];
+        let mut events = Vec::new();
+        for base in [1_000_000, 2_000_000] {
+            for (ds, seconds) in offsets {
+                let json = format!(r#"{{"unix_time":{}}}"#, base + seconds);
+                events.push(event(ds, 0x42, &json, base + 100));
+            }
+            events.push(event(500_000, 1, "{}", base + 100));
+        }
+        let clock = RingClock::from_events(&events);
+        let mut sorted = offsets;
+        sorted.sort_unstable();
+        for base in [1_000_000, 2_000_000] {
+            // Include both exact matches and midpoints, plus both extrapolation tails.
+            for ds in -20..=220 {
+                let &(tick, seconds) = sorted
+                    .iter()
+                    .min_by_key(|(a, _)| (*a as i128 - ds as i128).unsigned_abs())
+                    .unwrap();
+                let expected = (base + seconds) as f64 + (ds - tick) as f64 / 10.0;
+                assert_eq!(
+                    clock.unix_s(ds, base + 100),
+                    expected,
+                    "boot {base}, ds {ds}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_tick_uses_first_anchor_for_projection_and_last_for_bracket() {
+        let clock = RingClock::from_events(&[
+            event(100, 0x42, r#"{"unix_time":1000}"#, 5000),
+            event(100, 0x85, r#"{"unix_time":4000}"#, 5000),
+            event(200, 0x42, r#"{"unix_time":4010}"#, 5000),
+        ]);
+        // The adjacent anchors agree. Checking the bracket against the first
+        // duplicate instead would incorrectly detect a stall and return 4005.
+        assert_eq!(clock.unix_s(150, 5000), 1005.0);
+    }
+
+    #[test]
+    fn nearest_anchor_handles_extreme_query_ticks() {
+        let clock = RingClock::from_events(&[
+            event(0, 0x42, r#"{"unix_time":1000}"#, 2000),
+            event(100, 0x42, r#"{"unix_time":1500}"#, 2000),
+        ]);
+        assert_eq!(
+            clock.unix_s(i64::MIN, 2000),
+            1000.0 + i64::MIN as f64 / 10.0
+        );
+        assert_eq!(
+            clock.unix_s(i64::MAX, i64::MAX),
+            1500.0 + (i64::MAX - 100) as f64 / 10.0
+        );
     }
 
     #[test]
